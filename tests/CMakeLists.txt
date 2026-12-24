@@ -1,5 +1,8 @@
 enable_testing()
 
+add_executable(rate-fluid-transport-test rate-fluid-transport-test.cxx)
+add_test(NAME rate-fluid-transport COMMAND rate-fluid-transport-test)
+
 configure_file(run-test.sh.in run-test.sh)
 
 option(CODES_ENABLE_ZMQML_HYBRID_TESTS

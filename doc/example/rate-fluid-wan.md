@@ -1,88 +1,27 @@
-# Rate-based fluid WAN model
+# Finite-buffer fluid WAN
 
-`model-net-rate-fluid-wan` is an event-driven fluid WAN workload.  It does not
-use a forwarding interval.  Data and control propagation both use the physical
-`link_latency` configured in `RATE_FLUID_WAN`.
+## Run the example
 
-## Event workflow
+From the CODES root with an existing CMake build configured for ROSS, run
 
-- `FLOW_START`: source-terminal workload event.  Creates a finite source
-  backlog and sends `FLOW_REGISTER` toward the attached switch.
-- `FLOW_REGISTER`: travels downstream one link at a time and creates per-flow
-  state along the path.  The final switch can immediately determine the first
-  end-to-end admissible rate.
-- `RATE_FEEDBACK`: travels upstream and carries the rate that the downstream
-  path currently permits.  A flow start, flow completion, new contention, or a
-  changed downstream constraint can cause new feedback.
-- `DATA_RATE_UPDATE`: travels downstream and carries the *actual* data rate
-  emitted by the upstream terminal/switch.  This is intentionally distinct
-  from `RATE_FEEDBACK`: control information must first reach the source before
-  the physical incoming data rate changes downstream.
-- `BUFFER_THRESHOLD`: switch-wide shared-buffer event used only for predicted
-  HIGH and LOW watermark crossings. Queue occupancy is integrated analytically
-  between state-changing events. Per-flow queue drain timing is handled by an
-  internal `QUEUE_DRAIN` event and is not a buffer-threshold condition.
-- `PAUSE_UPDATE`: flow-selective PAUSE/RESUME propagated upstream using the same
-  link latency. At a HIGH watermark, the switch chooses the largest current
-  incoming-rate contributors until the present buffer-growth rate is arrested;
-  at LOW, it resumes the flows that it paused. Local egress scheduling always
-  enforces link capacity while PAUSE protects the finite shared buffer.
-- `FLOW_COMPLETE`: predicted source completion.  The source emits a zero
-  `DATA_RATE_UPDATE` and propagates completion downstream.  Buffered data is
-  still allowed to drain before the destination is marked complete.
-
-When `debug: 1`, each switch prints its shared-buffer occupancy whenever the
-analytically integrated occupancy changes. These debug messages are observational; HIGH/LOW threshold
-timing remains analytically predicted from the current aggregate queue slope.
-
-Every switch event first advances all queue state from the preceding event time
-to the current ROSS timestamp.  For a flow with constant rates over `dt`,
-
-```
-queue += (incoming_rate - outgoing_rate) * dt
+```sh
+cmake --build build --target model-net-rate-fluid-wan -j 4
+mpirun -np 1 ./build/src/model-net-rate-fluid-wan --sync=1 -- \
+    build/doc/example/rate-fluid-wan.yaml
+cat rate-fluid-flow-summary.csv
 ```
 
-with the rate-to-data conversion determined from the configured rate/data unit
-pair.  The same approach is used by source remaining-data and destination
-received-data accounting.
+The example sends 12 GB and 4 GB to terminal 5 from different sources.
+The summary records application start, unique bytes delivered, last-byte
+delivery time and flow completion time (FCT). An incomplete transfer has
+`completed=0` and `NA` for finish and FCT. Increase `simulation.end_time`
+if the experiment requires all transfers to finish. Each switch reports
+its final backlog and cumulative dropped bytes. Set `debug: 1` to log
+committed queue samples. Sort by switch and `end_s` for parallel runs.
 
-## Units
+## Inputs and migration
 
-Rates accept only `Mbps` and `Gbps`.
-
-Flow sizes accept `MB` and `GB`.  `switch_buffer` accepts `MB`/`GB`; legacy
-`Mb`/`Gb` buffer spellings are also accepted and converted to bytes.
-
-The model preserves homogeneous units:
-
-- all `Gbps` -> rates are simulated/reported in `Gbps`;
-- all `Mbps` -> rates are simulated/reported in `Mbps`;
-- mixed `Gbps`/`Mbps` -> rates are normalized to `Mbps`;
-- all `GB` -> data are simulated/reported in `GB`;
-- all `MB` -> data are simulated/reported in `MB`;
-- mixed `GB`/`MB` -> data are normalized to `MB`.
-
-Flow start times accept `s` and `ms` (the latency parser also accepts `us` and
-`ns`).  If all flow start times use seconds, output times use seconds.  If
-millisecond and second start specifications are mixed, output uses
-milliseconds.
-
-## Files
-
-The topology YAML follows the earlier fluid-flow-WAN layout:
-
-```yaml
-topology:
-  switches:
-    S0:
-      terminals: 2
-      terminal_bandwidth: "100 Gbps"
-      switch_buffer: "8 GB"
-      connections:
-        S1: "25 Gbps"
-```
-
-The flow CSV is one row per finite transfer:
+Keep the topology YAML and five-column flow CSV. For example,
 
 ```csv
 start_time,flow_id,source_terminal,destination_terminal,size
@@ -90,65 +29,97 @@ start_time,flow_id,source_terminal,destination_terminal,size
 1 s,2,2,5,4 GB
 ```
 
-The preferred current-CODES configuration is YAML.  The LP layout uses the
-`groups` topology escape hatch and model-specific knobs live under `sections`:
+Use Mbps or Gbps for capacities, MB or GB for data, and s or ms for
+start times. Units are decimal. Queue sizes also accept Mb or Gb.
+Summary columns retain the input units for homogeneous data and times,
+and use MB or ms for mixed inputs.
+
+Remove the legacy pause_enabled and watermark keys from existing configs.
+They are ignored. The section in the example uses
 
 ```yaml
-schema_version: 1
-
-topology:
-  format: groups
-  params:
-    message_size: 65536
-  groups:
-    RATE_FLUID_WAN_GRP:
-      repetitions: 1
-      lps:
-        rate-fluid-wan-switch-lp: 3
-        rate-fluid-wan-terminal-lp: 6
-
-simulation:
-  end_time: "30s"
-  pe_mem_factor: 1024
-
 sections:
   rate_fluid_wan:
-    topology_file: rate-fluid-wan-topology.yaml
-    flow_file: rate-fluid-wan-flows.csv
+    topology_file: "rate-fluid-wan-topology.yaml"
+    flow_file: "rate-fluid-wan-flows.csv"
     link_latency: "1 ms"
-    pause_enabled: 1
-    pause_high_watermark_fraction: 0.80
-    pause_low_watermark_fraction: 0.50
-    debug: 1
-    flow_summary_file: rate-fluid-flow-summary.csv
+    steps_per_link: 4
+    mss_bytes: 1460
+    debug: 0
+    flow_summary_file: "rate-fluid-flow-summary.csv"
 ```
 
-A legacy `.conf` equivalent is also included as `rate-fluid-wan.conf`; the
-executable uses the normal CODES configuration API and accepts either form.
+Use the same payload segment size as the reference transport. The default
+initial window is ten segments. Link budgets count payload bytes only.
+For the nine-flow, 2015 GB Experiment 1 input, retain its 5 ms latency
+and use a 300 s horizon for complete runs. The original 120 s horizon
+can truncate the longest transfer. A message size of 256 bytes suffices
+for this model. Larger values increase the memory cost of the event pool.
 
-With `debug="1"`, every event is printed, for example:
+## Event and queue semantics
 
-```text
-FLOW START(F1) at terminal S0.0 at 0.000000 s
-FLOW REGISTER(F1) at switch S0 at 0.001000 s
-RATE FEEDBACK(F1) at switch S0 at 0.005000 s rate=25.000000 Gbps
-DATA RATE UPDATE(F1) at switch S0 at 0.007000 s rate=25.000000 Gbps
+The model batches byte ranges over a common time step. Divide link latency
+by steps_per_link and round to the nearest nanosecond to get the step.
+A hop takes steps_per_link steps. Start times are rounded to nanoseconds
+and aligned upward to a step boundary. FCT includes any alignment delay.
+Link capacity per step rounds to whole bytes and must be at least one byte.
+Increase steps_per_link to check sensitivity, especially for short transfers
+and small queues. This resolution affects both losses and completion times.
+
+1. FLOW_START activates a sender. WINDOW_UPDATE processes all ACKs for the
+   step in transmission order, checks timeouts and computes demand from
+   the window divided by smoothed RTT. Outstanding bytes consume window
+   credit. Active flows share their source NIC up to their individual demands.
+2. DATA_ARRIVAL carries a sequence range and transmission serial to the
+   next switch. QUEUE_UPDATE serves older FIFO batches on each egress
+   first. Spare service goes to new arrivals in the same interval. Batches
+   advance one link latency per hop, with delivery at the end of the final
+   interval. Idle switches stop scheduling updates.
+3. All egresses draw on one shared buffer. Free space after service is
+   split in proportion to the unserved arrivals at each port. Within a
+   batch, service and admission are proportional to arriving bytes per
+   flow, with deterministic integer rounding. Each flow retains its prefix
+   in transmission order. Only the unadmitted suffix is dropped. For
+   example, if a full queue drains 40 bytes and two flows send 60 and 20
+   bytes, they retain 30 and 10 bytes and lose 30 and 10 bytes.
+4. DELIVERY merges overlapping byte ranges. Completion occurs when the
+   destination has every byte. ACK_FEEDBACK takes the forward path's
+   propagation delay in reverse, assuming symmetric propagation and
+   negligible ACK bandwidth. A later acknowledged transmission exposes
+   gaps on the fixed FIFO route. The sender retries missing ranges before
+   new data. A timeout covers tail losses. Old transmission IDs protect
+   against delayed ACKs after a retry.
+
+The sender approximates CUBIC. Slow start grows with acknowledged bytes.
+A gap reduces the window by a factor of 0.7 with a two-segment floor,
+once for the transmissions outstanding at loss detection. Subsequent ACKs
+drive growth toward a cubic target (C = 0.4, time in seconds) with a
+linear growth floor. Timeouts reset the window to one segment and back
+off the timer. The model omits packet headers, explicit duplicate ACK
+thresholds, reverse-path queues, packet reordering and detailed TCP recovery.
+Use a separate TCP reference for empirical comparisons.
+
+## Verification
+
+With BUILD_TESTING enabled, run
+
+```sh
+cmake --build build --target rate-fluid-transport-test
+ctest --test-dir build -R '^rate-fluid-transport$' --output-on-failure
 ```
 
-## Build and run
+Alternatively, run the standalone tests without MPI or ROSS.
 
-After configuring and rebuilding CODES, run from the build directory:
-
-```bash
-mpirun -np 1 ./src/model-net-rate-fluid-wan --sync=1 -- \
-  doc/example/rate-fluid-wan.yaml
+```sh
+c++ -std=c++17 tests/rate-fluid-transport-test.cxx -o /tmp/rate-fluid-test
+/tmp/rate-fluid-test
 ```
 
-The generated example configuration, topology, and flow CSV are placed in
-`build/doc/example/`. The flow summary is written to
-`build/rate-fluid-flow-summary.csv` when the command above is launched from
-the build directory.
-
-The example uses a generous `message_size` because the event message
-contains rollback metadata for continuous queue/rate state.  The executable
-checks `sizeof(rate_msg)` against the configured ROSS message size at startup.
+The checks cover service before overflow, cross-port sharing, gap recovery,
+tail loss, duplicate delivery and byte conservation over two bottlenecks.
+For rollback testing repeat the example with ROSS 8.1.1 and `--sync=6`.
+Optimistic execution saves a copy of the local state per speculative
+event until commit or reversal. Account for the extra memory when sizing
+parallel jobs. For a two-rank Experiment 1 run, the tested configuration
+used `pe_mem_factor: 32768`, `message_size: 256` and `--sync=3 --gvt-interval=2`.
+Compare summaries sorted by flow ID because MPI rank order can differ.
